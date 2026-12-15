@@ -1,109 +1,90 @@
-import os
-import shutil
-from fastapi import FastAPI, Request, Depends, UploadFile, File, Form, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse
+from typing import List, Annotated
+from pydantic import BaseModel
+import uvicorn
+from fastapi import FastAPI, Request, UploadFile, File
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy.orm import Session
-from pydantic import BaseModel
-from database import SessionLocal, engine, Base
-from models import Item
+from src.services.redis_db import RedisService
 
-Base.metadata.create_all(bind=engine)
+app = FastAPI()
 
-app = FastAPI(title="FastAPI CRUD")
-
-os.makedirs("static", exist_ok=True)
-os.makedirs("templates", exist_ok=True)
-os.makedirs("uploads", exist_ok=True)
-
-app.mount("/static", StaticFiles(directory="static"), name="static")
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
-templates = Jinja2Templates(directory="templates")
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-class ItemSchema(BaseModel):
+# Define Item model
+class Item(BaseModel):
     name: str
-    description: str = ""
     price: float
 
-    class Config:
-        orm_mode = True
+class User(BaseModel):
+    name: str
+    items: dict[str, Item]
 
-@app.get("/items/")
-def read_items(db: Session = Depends(get_db)):
-    return db.query(Item).all()
+# Temporary in-memory storage
+items = {}
+
+user = User(name="Base", items={})
+
+app.mount("/static", StaticFiles(directory="static"), name="static")
+templates = Jinja2Templates(directory="templates")
+
+redis_cli = None
+
+@app.on_event('startup')
+async def startup():
+    global redis_cli
+    redis_cli = RedisService()
+    redis_cli.get_redis_client()
+    return redis_cli
+
 
 @app.post("/items/")
-def create_item(item: ItemSchema, db: Session = Depends(get_db)):
-    db_item = Item(**item.dict())
-    db.add(db_item)
-    db.commit()
-    db.refresh(db_item)
-    return db_item
+async def create_item(item: Item):
+    global redis_cli
+    redis_cli.set_redis_key('1',100)
+    print(redis_cli.get_redis_key('1'))
+    item_id = len(items) + 1
+    user.items[item_id] = item
+    return {"id": item_id, "item": item}
 
-@app.get("/items/{item_id}")
-def read_item(item_id: int, db: Session = Depends(get_db)):
-    item = db.query(Item).filter(Item.id == item_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Item not found")
-    return item
+@app.post("/upload/")
+async def upload_files(files: Annotated[List[UploadFile], File(description="Upload multiple files")]):
+    results = []
+    for file in files:
+        content = await file.read()
+        with open(file.filename, "wb") as f:
+            f.write(content)
+        results.append({"filename": file.filename, "size": len(content)})
+    return {"message": "Files uploaded successfully", "files": results}
 
-@app.put("/items/{item_id}")
-def update_item(item_id: int, item: ItemSchema, db: Session = Depends(get_db)):
-    db_item = db.query(Item).filter(Item.id == item_id).first()
-    if not db_item:
-        raise HTTPException(status_code=404, detail="Item not found")
-    for key, value in item.dict().items():
-        setattr(db_item, key, value)
-    db.commit()
-    db.refresh(db_item)
-    return db_item
 
-@app.delete("/items/{item_id}")
-def delete_item(item_id: int, db: Session = Depends(get_db)):
-    db_item = db.query(Item).filter(Item.id == item_id).first()
-    if not db_item:
-        raise HTTPException(status_code=404, detail="Item not found")
-    db.delete(db_item)
-    db.commit()
-    return {"message": "Item deleted"}
+
+
 
 @app.get("/", response_class=HTMLResponse)
-def index(request: Request, db: Session = Depends(get_db)):
-    items = db.query(Item).all()
-    return templates.TemplateResponse("index.html", {"request": request, "items": items})
+async def read_root(request: Request):
+    message = f"hello {user.name}"
+    return templates.TemplateResponse(request, "index.html", {"message": message, "user_items": user.items})
 
-@app.get("/create", response_class=HTMLResponse)
-def create_form(request: Request):
-    return templates.TemplateResponse("item_form.html", {"request": request, "item": None})
+# READ
+@app.get("/items/{item_id}")
+async def read_item(item_id: int):
+    return user.items.get(item_id, {"error": "Item not found"})
 
-@app.post("/create")
-def create_from_form(name: str = Form(...), description: str = Form(""), price: float = Form(...), db: Session = Depends(get_db)):
-    db_item = Item(name=name, description=description, price=price)
-    db.add(db_item)
-    db.commit()
-    return RedirectResponse(url="/", status_code=303)
+# UPDATE
+@app.put("/items/{item_id}")
+async def update_item(item_id: int, item: Item):
+    if item_id in user.items:
+        user.items[item_id] = item
+        return {"message": "Item updated", "item": item}
+    return {"error": "Item not found"}
 
-@app.get("/upload", response_class=HTMLResponse)
-def upload_form(request: Request):
-    return templates.TemplateResponse("upload.html", {"request": request})
+# DELETE
+@app.delete("/items/{item_id}")
+async def delete_item(item_id: int):
+    if item_id in user.items:
+        deleted_item = user.items.pop(item_id)
+        return {"message": "Item deleted", "item": deleted_item}
+    return {"error": "Item not found"}
 
-@app.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
-    
-    allowed = (".png", ".jpg", ".jpeg")
-    if not file.filename.lower().endswith(allowed):
-        raise HTTPException(status_code=400, detail="Только PNG или JPG")
 
-    file_path = os.path.join("uploads", file.filename)
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-
-    return {"filename": file.filename, "url": f"/uploads/{file.filename}"}
+if __name__ == "__main__":
+    uvicorn.run(app, host="localhost", port=8000)
